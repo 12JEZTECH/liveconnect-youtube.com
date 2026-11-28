@@ -156,6 +156,9 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS idx_creator_user_kind ON creator_records(user_id,kind)")
 
 init_db()
+with db() as con:
+    con.execute("CREATE TABLE IF NOT EXISTS privacy_acknowledgments (user_id BIGINT NOT NULL, policy_version TEXT NOT NULL, acknowledged_at TEXT NOT NULL, PRIMARY KEY(user_id,policy_version))")
+    con.execute("CREATE TABLE IF NOT EXISTS privacy_requests (request_id TEXT PRIMARY KEY, user_id BIGINT NOT NULL, kind TEXT NOT NULL, details TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
 
 def hash_password(password, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -352,7 +355,9 @@ def home(request: Request):
     return HTMLResponse((APP_DIR / "templates" / "index.html").read_text())
 
 @app.post("/api/register")
-def register(request: Request, email: str = Form(...), password: str = Form(...)):
+def register(request: Request, email: str = Form(...), password: str = Form(...), privacy_ack: str = Form("")):
+    if privacy_ack != "yes":
+        raise HTTPException(400, "Please acknowledge the privacy notice.")
     email = email.strip().lower()
     if "@" not in email or len(password) < 8:
         raise HTTPException(400, "Enter a valid email and a password of at least 8 characters.")
@@ -361,6 +366,7 @@ def register(request: Request, email: str = Form(...), password: str = Form(...)
         with db() as con:
             cur = con.execute("INSERT INTO users(email,salt,password_hash,created_at,is_admin) VALUES(?,?,?,?,?)",
                               (email, salt, digest, datetime.now(timezone.utc).isoformat(), 1 if email == ADMIN_EMAIL else 0))
+            con.execute("INSERT INTO privacy_acknowledgments(user_id,policy_version,acknowledged_at) VALUES(?,?,?)", (cur.lastrowid,"2026-11-28",datetime.now(timezone.utc).isoformat()))
             trial_start = datetime.now(timezone.utc)
             con.execute("INSERT INTO subscriptions(user_id,plan_name,amount,starts_at,expires_at,status,updated_at) VALUES(?,?,?,?,?,?,?)",
                         (cur.lastrowid,"30-day free trial",0,trial_start.isoformat(),(trial_start+timedelta(days=TRIAL_DAYS)).isoformat(),"trial",trial_start.isoformat()))
@@ -865,3 +871,44 @@ async def remote_camera_signal(ws: WebSocket, token: str, role: str):
             except RuntimeError:
                 pass
         REMOTE_CAMERA_ROOMS.pop(token, None)
+
+
+@app.post("/api/privacy/request")
+async def privacy_request(request: Request):
+    user = require_user(request)
+    body = await request.json()
+    kind = str(body.get("kind",""))
+    if kind not in ("access","correction","erasure","objection","restriction","portability","withdrawal"):
+        raise HTTPException(400,"Choose a valid privacy request.")
+    details = str(body.get("details","")).strip()[:2000]
+    rid = secrets.token_hex(16)
+    with db() as con:
+        con.execute("INSERT INTO privacy_requests(request_id,user_id,kind,details,status,created_at) VALUES(?,?,?,?,?,?)",(rid,user["id"],kind,details,"pending",utc_now()))
+    return {"request_id":rid,"status":"pending"}
+
+@app.get("/api/privacy/requests")
+def privacy_requests(request: Request):
+    user = require_user(request)
+    with db() as con:
+        rows = con.execute("SELECT request_id,kind,status,created_at FROM privacy_requests WHERE user_id=? ORDER BY created_at DESC",(user["id"],)).fetchall()
+    return [dict(r) for r in rows]
+
+@app.get("/api/admin/privacy")
+def admin_privacy(request: Request):
+    require_admin(request)
+    with db() as con:
+        rows = con.execute("SELECT p.*,u.email FROM privacy_requests p JOIN users u ON u.id=p.user_id ORDER BY p.created_at DESC").fetchall()
+    return [dict(r) for r in rows]
+
+@app.post("/api/admin/privacy/{rid}")
+async def admin_privacy_update(rid: str, request: Request):
+    require_admin(request)
+    body = await request.json()
+    status = body.get("status")
+    if status not in ("pending","in_review","resolved"):
+        raise HTTPException(400,"Invalid status.")
+    with db() as con:
+        cur = con.execute("UPDATE privacy_requests SET status=? WHERE request_id=?",(status,rid))
+        if not cur.rowcount:
+            raise HTTPException(404,"Request not found.")
+    return {"ok":True}

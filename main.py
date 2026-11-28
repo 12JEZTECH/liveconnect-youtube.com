@@ -873,6 +873,49 @@ async def remote_camera_signal(ws: WebSocket, token: str, role: str):
         REMOTE_CAMERA_ROOMS.pop(token, None)
 
 
+with db() as con:
+    con.execute("CREATE TABLE IF NOT EXISTS compliance_events (event_id TEXT PRIMARY KEY, actor_id BIGINT NOT NULL, action TEXT NOT NULL, object_id TEXT NOT NULL, created_at TEXT NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS compliance_register (record_id TEXT PRIMARY KEY, category TEXT NOT NULL, title TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT NOT NULL, actor_id BIGINT NOT NULL, deadline TEXT)")
+
+@app.get("/api/admin/compliance")
+def compliance_register(request: Request):
+    require_admin(request)
+    with db() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM compliance_register ORDER BY created_at DESC").fetchall()]
+
+@app.post("/api/admin/compliance")
+async def create_compliance_record(request: Request):
+    admin = require_admin(request)
+    body = await request.json()
+    category = body.get("category")
+    if category not in ("breach_controller","breach_processor","dpia","transfer","retention","lawful_basis","processor_agreement","registration","review"):
+        raise HTTPException(400,"Invalid compliance category")
+    title = str(body.get("title","")).strip()[:200]
+    details = str(body.get("details","")).strip()[:8000]
+    if not title or not details:
+        raise HTTPException(400,"Title and details required")
+    deadline = None
+    if category.startswith("breach_"):
+        try:
+            aware = datetime.fromisoformat(str(body.get("aware_at","")))
+            if aware.tzinfo is None or aware > datetime.now(timezone.utc):
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(400,"Supply the actual awareness date and time with timezone")
+        deadline = (aware + timedelta(hours=72 if category=="breach_controller" else 48)).isoformat()
+        details = "Awareness: "+aware.isoformat()+"\n"+details
+    rid = secrets.token_hex(16)
+    with db() as con:
+        con.execute("INSERT INTO compliance_register(record_id,category,title,details,created_at,actor_id,deadline) VALUES(?,?,?,?,?,?,?)",(rid,category,title,details,utc_now(),admin["id"],deadline))
+        con.execute("INSERT INTO compliance_events(event_id,actor_id,action,object_id,created_at) VALUES(?,?,?,?,?)",(secrets.token_hex(16),admin["id"],"compliance_record_created",rid,utc_now()))
+    return {"record_id":rid,"deadline":deadline}
+
+@app.get("/api/admin/compliance/audit")
+def compliance_audit(request: Request):
+    require_admin(request)
+    with db() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM compliance_events ORDER BY created_at DESC LIMIT 500").fetchall()]
+
 @app.post("/api/privacy/request")
 async def privacy_request(request: Request):
     user = require_user(request)
@@ -902,7 +945,7 @@ def admin_privacy(request: Request):
 
 @app.post("/api/admin/privacy/{rid}")
 async def admin_privacy_update(rid: str, request: Request):
-    require_admin(request)
+    admin = require_admin(request)
     body = await request.json()
     status = body.get("status")
     if status not in ("pending","in_review","resolved"):
@@ -911,4 +954,5 @@ async def admin_privacy_update(rid: str, request: Request):
         cur = con.execute("UPDATE privacy_requests SET status=? WHERE request_id=?",(status,rid))
         if not cur.rowcount:
             raise HTTPException(404,"Request not found.")
+        con.execute("INSERT INTO compliance_events(event_id,actor_id,action,object_id,created_at) VALUES(?,?,?,?,?)",(secrets.token_hex(16),admin["id"],"privacy_"+status,rid,utc_now()))
     return {"ok":True}

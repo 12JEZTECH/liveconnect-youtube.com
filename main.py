@@ -408,6 +408,29 @@ def admin_login(request: Request, email: str = Form(...), password: str = Form(.
     request.session["uid"] = row["id"]
     return {"ok": True, "email": row["email"]}
 
+@app.post("/api/admin/activate")
+def admin_activate(request: Request, email: str = Form(...), temporary_password: str = Form(...), new_password: str = Form(...)):
+    email = email.strip().lower()
+    token = os.getenv("ADMIN_ACTIVATION_TOKEN", "")
+    expiry = os.getenv("ADMIN_ACTIVATION_EXPIRES", "")
+    if not token or not expiry or email != ADMIN_EMAIL or not hmac.compare_digest(temporary_password.encode(), token.encode()):
+        raise HTTPException(401, "Invalid or expired activation credentials.")
+    if datetime.now(timezone.utc) >= datetime.fromisoformat(expiry):
+        raise HTTPException(401, "Activation expired.")
+    if len(new_password) < 12 or len(new_password) > 256 or new_password == temporary_password:
+        raise HTTPException(400, "Choose a different password of 12 to 256 characters.")
+    fingerprint = hashlib.sha256(token.encode()).hexdigest()
+    salt, digest = hash_password(new_password)
+    try:
+        with db() as con:
+            con.execute("CREATE TABLE IF NOT EXISTS admin_activation_receipts (fingerprint TEXT PRIMARY KEY, consumed_at TEXT NOT NULL)")
+            con.execute("INSERT INTO admin_activation_receipts(fingerprint,consumed_at) VALUES(?,?)", (fingerprint, datetime.now(timezone.utc).isoformat()))
+            con.execute("INSERT INTO users(email,salt,password_hash,created_at,is_admin) VALUES(?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash,is_admin=1", (email,salt,digest,datetime.now(timezone.utc).isoformat(),1))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Activation already used.")
+    request.session.clear()
+    return {"ok": True, "email": email}
+
 @app.post("/api/logout")
 def logout(request: Request):
     request.session.clear()

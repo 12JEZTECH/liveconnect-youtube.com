@@ -361,11 +361,13 @@ def register(request: Request, email: str = Form(...), password: str = Form(...)
     email = email.strip().lower()
     if "@" not in email or len(password) < 8:
         raise HTTPException(400, "Enter a valid email and a password of at least 8 characters.")
+    if email == ADMIN_EMAIL:
+        raise HTTPException(403, "Administrator accounts must be provisioned privately.")
     salt, digest = hash_password(password)
     try:
         with db() as con:
             cur = con.execute("INSERT INTO users(email,salt,password_hash,created_at,is_admin) VALUES(?,?,?,?,?)",
-                              (email, salt, digest, datetime.now(timezone.utc).isoformat(), 1 if email == ADMIN_EMAIL else 0))
+                              (email, salt, digest, datetime.now(timezone.utc).isoformat(), 0))
             con.execute("INSERT INTO privacy_acknowledgments(user_id,policy_version,acknowledged_at) VALUES(?,?,?)", (cur.lastrowid,"2026-11-28",datetime.now(timezone.utc).isoformat()))
             trial_start = datetime.now(timezone.utc)
             con.execute("INSERT INTO subscriptions(user_id,plan_name,amount,starts_at,expires_at,status,updated_at) VALUES(?,?,?,?,?,?,?)",
@@ -385,9 +387,23 @@ def login(request: Request, email: str = Form(...), password: str = Form(...)):
     _, digest = hash_password(password, row["salt"])
     if not hmac.compare_digest(digest, row["password_hash"]):
         raise HTTPException(401, "Email or password is incorrect.")
-    if row["email"].strip().lower() == ADMIN_EMAIL:
-        with db() as con:
-            con.execute("UPDATE users SET is_admin=1 WHERE id=?", (row["id"],))
+    request.session.clear()
+    request.session["uid"] = row["id"]
+    return {"ok": True, "email": row["email"]}
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_home(request: Request):
+    return HTMLResponse((APP_DIR / "templates" / "index.html").read_text())
+
+@app.post("/api/admin/login")
+def admin_login(request: Request, email: str = Form(...), password: str = Form(...)):
+    with db() as con:
+        row = con.execute("SELECT * FROM users WHERE email=?", (email.strip().lower(),)).fetchone()
+    if not row:
+        raise HTTPException(401, "Invalid administrator credentials.")
+    _, digest = hash_password(password, row["salt"])
+    if not hmac.compare_digest(digest, row["password_hash"]) or not row["is_admin"]:
+        raise HTTPException(401, "Invalid administrator credentials.")
     request.session.clear()
     request.session["uid"] = row["id"]
     return {"ok": True, "email": row["email"]}

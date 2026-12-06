@@ -70,7 +70,10 @@ body[data-theme="floral"] .admin-stat{background:#fff7fa;border-color:#ecd1dd}
 body[data-theme="floral"] .data-table th,body[data-theme="floral"] .data-table td{border-color:#ecd1dd}
 @media(max-width:900px){.layout{grid-template-columns:1fr}.layout>aside{position:relative;top:auto;max-height:none;overflow:visible}.side-tools{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:560px){.side-tools{grid-template-columns:1fr 1fr}.admin-grid{grid-template-columns:1fr 1fr}.panel{padding:14px}.video-wrap{border-radius:10px}.camera-grid.dual{grid-template-columns:1fr 1fr}.camera-tag{font-size:9px;left:4px;bottom:4px;padding:4px}}
-</style><script src="https://accounts.google.com/gsi/client" async></script>
+</style><script>
+function initClient(){window.liveConnectGoogleIdentityReady=!!window.google?.accounts?.id;document.dispatchEvent(new Event("liveconnect-google-ready"));}
+</script>
+<script src="https://accounts.google.com/gsi/client" onload="initClient()" async></script>
 </head>
 <body><div class="wrap">
 <header class="top"><div><div class="brand">LIVE<span>CONNECT</span></div><div class="muted small">Creator Studio · YouTube Live control room</div></div><div class="actions"><div class="theme-picker"><label for="themeSelect">Studio theme</label><select id="themeSelect" aria-label="Choose studio theme"><option value="studio">Neon studio</option><option value="floral">Floral garden</option></select></div><span id="who" class="muted small"></span><button id="logout" class="secondary hidden">Sign out</button></div></header>

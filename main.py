@@ -341,6 +341,30 @@ def youtube_credentials(user_id):
                         (creds.to_json(), datetime.now(timezone.utc).isoformat(), user_id))
     return creds
 
+# Bounded, non-persistent same-origin throughput probes.
+NETWORK_TEST_PAYLOAD = os.urandom(1024 * 1024)
+
+@app.get("/api/network/ping")
+def network_ping():
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+@app.get("/api/network/download")
+def network_download():
+    return Response(NETWORK_TEST_PAYLOAD, media_type="application/octet-stream", headers={"Cache-Control": "no-store", "Content-Encoding": "identity"})
+
+@app.post("/api/network/upload")
+async def network_upload(request: Request):
+    if request.headers.get("origin") != BASE_URL:
+        raise HTTPException(403, "Same-origin test required")
+    if request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "Binary test payload required")
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > 1024 * 1024:
+            raise HTTPException(413, "Test payload too large")
+    return {"bytes": total}
+
 @app.get("/health")
 def health():
     try:

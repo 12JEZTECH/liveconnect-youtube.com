@@ -349,11 +349,15 @@ def network_ping():
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 @app.get("/api/network/download")
-def network_download():
-    return Response(NETWORK_TEST_PAYLOAD, media_type="application/octet-stream", headers={"Cache-Control": "no-store", "Content-Encoding": "identity"})
+def network_download(size: int = 32768):
+    if size not in (32768, 1048576):
+        raise HTTPException(400, "Unsupported test size")
+    return Response(NETWORK_TEST_PAYLOAD[:size], media_type="application/octet-stream", headers={"Cache-Control": "no-store", "Content-Encoding": "identity"})
 
 @app.post("/api/network/upload")
-async def network_upload(request: Request):
+async def network_upload(request: Request, size: int = 32768):
+    if size not in (32768, 1048576):
+        raise HTTPException(400, "Unsupported test size")
     if request.headers.get("origin") != BASE_URL:
         raise HTTPException(403, "Same-origin test required")
     if request.headers.get("content-type") != "application/octet-stream":
@@ -361,7 +365,7 @@ async def network_upload(request: Request):
     total = 0
     async for chunk in request.stream():
         total += len(chunk)
-        if total > 1024 * 1024:
+        if total > size:
             raise HTTPException(413, "Test payload too large")
     return {"bytes": total}
 

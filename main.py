@@ -167,13 +167,21 @@ def hash_password(password, salt=None):
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 310000).hex()
     return salt, digest
 
+def admin_session_marker(password_hash):
+    return hmac.new(SECRET_KEY.encode(), ("admin-session:"+password_hash).encode(), hashlib.sha256).hexdigest()
+
 def current_user(request):
     uid = request.session.get("uid")
     if not uid:
         return None
     with db() as con:
-        row = con.execute("SELECT id,email FROM users WHERE id=?", (uid,)).fetchone()
-    return dict(row) if row else None
+        row = con.execute("SELECT id,email,is_admin,password_hash FROM users WHERE id=?", (uid,)).fetchone()
+    if not row:
+        return None
+    if row["is_admin"] and not hmac.compare_digest(str(request.session.get("admin_auth", "")), admin_session_marker(row["password_hash"])):
+        request.session.clear()
+        return None
+    return {"id":row["id"],"email":row["email"]}
 
 def require_user(request):
     user = current_user(request)
@@ -419,6 +427,8 @@ def login(request: Request, email: str = Form(...), password: str = Form(...)):
         raise HTTPException(401, "Email or password is incorrect.")
     request.session.clear()
     request.session["uid"] = row["id"]
+    if row["is_admin"]:
+        request.session["admin_auth"] = admin_session_marker(row["password_hash"])
     return {"ok": True, "email": row["email"]}
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -436,6 +446,8 @@ def admin_login(request: Request, email: str = Form(...), password: str = Form(.
         raise HTTPException(401, "Invalid administrator credentials.")
     request.session.clear()
     request.session["uid"] = row["id"]
+    if row["is_admin"]:
+        request.session["admin_auth"] = admin_session_marker(row["password_hash"])
     return {"ok": True, "email": row["email"]}
 
 @app.post("/api/admin/activate")
@@ -443,13 +455,20 @@ def admin_activate(request: Request, email: str = Form(...), temporary_password:
     email = email.strip().lower()
     token = os.getenv("ADMIN_ACTIVATION_TOKEN", "")
     expiry = os.getenv("ADMIN_ACTIVATION_EXPIRES", "")
-    if not token or not expiry or email != ADMIN_EMAIL or not hmac.compare_digest(temporary_password.encode(), token.encode()):
-        raise HTTPException(401, "Invalid or expired activation credentials.")
-    if datetime.now(timezone.utc) >= datetime.fromisoformat(expiry):
-        raise HTTPException(401, "Activation expired.")
+    fingerprint = hashlib.sha256(temporary_password.encode()).hexdigest()
+    expected = token.removeprefix("sha256:") if token.startswith("sha256:") else hashlib.sha256(token.encode()).hexdigest()
+    if not token or not expiry or email != ADMIN_EMAIL or not hmac.compare_digest(fingerprint, expected):
+        raise HTTPException(401, "Invalid or expired recovery credentials.")
+    try:
+        expires_at = datetime.fromisoformat(expiry)
+        if expires_at.tzinfo is None:
+            raise ValueError("Missing timezone")
+    except ValueError:
+        raise HTTPException(503, "Administrator recovery is not configured correctly.")
+    if datetime.now(timezone.utc) >= expires_at:
+        raise HTTPException(401, "Recovery password expired.")
     if len(new_password) < 12 or len(new_password) > 256 or new_password == temporary_password:
         raise HTTPException(400, "Choose a different password of 12 to 256 characters.")
-    fingerprint = hashlib.sha256(token.encode()).hexdigest()
     salt, digest = hash_password(new_password)
     try:
         with db() as con:
@@ -460,6 +479,25 @@ def admin_activate(request: Request, email: str = Form(...), temporary_password:
         raise HTTPException(409, "Activation already used.")
     request.session.clear()
     return {"ok": True, "email": email}
+
+@app.post("/api/admin/change-password")
+def admin_change_password(request: Request, current_password: str = Form(...), new_password: str = Form(...)):
+    user = require_admin(request)
+    if len(new_password) < 12 or len(new_password) > 256 or new_password == current_password:
+        raise HTTPException(400, "Choose a different password of 12 to 256 characters.")
+    with db() as con:
+        row = con.execute("SELECT salt,password_hash FROM users WHERE id=? AND is_admin=1" + (" FOR UPDATE" if DATABASE_URL else ""), (user["id"],)).fetchone()
+        if not row:
+            raise HTTPException(403, "Administrator access required.")
+        _, current_digest = hash_password(current_password, row["salt"])
+        if not hmac.compare_digest(current_digest, row["password_hash"]):
+            raise HTTPException(401, "Current password is incorrect.")
+        salt, digest = hash_password(new_password)
+        updated = con.execute("UPDATE users SET salt=?,password_hash=? WHERE id=? AND password_hash=?", (salt,digest,user["id"],row["password_hash"]))
+        if not updated.rowcount:
+            raise HTTPException(409, "Password changed elsewhere. Sign in again.")
+    request.session.clear()
+    return {"ok":True, "message":"Password changed. Sign in again."}
 
 @app.post("/api/logout")
 def logout(request: Request):

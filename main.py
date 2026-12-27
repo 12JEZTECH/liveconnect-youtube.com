@@ -1,6 +1,8 @@
 import os, sqlite3, hashlib, hmac, secrets, json, subprocess, tempfile, mimetypes, asyncio, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+import re
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 if DATABASE_URL:
@@ -568,6 +570,115 @@ async def create_broadcast(request: Request):
         raise HTTPException(502, "YouTube could not create the broadcast. Check that live streaming is enabled for your channel, YouTube Data API v3 is enabled, and the connected Google account has the required permissions.")
 
 
+def parse_youtube_broadcast_id(value):
+    raw = str(value or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
+        return raw
+    try:
+        parsed = urlparse(raw if "://" in raw else "https://" + raw)
+        if parsed.scheme not in ("https", "http") or parsed.username or parsed.password or parsed.port is not None:
+            raise ValueError()
+        host = (parsed.hostname or "").lower()
+        parts = parsed.path.strip("/").split("/")
+        if host == "youtu.be" and len(parts) == 1:
+            video_id = parts[0]
+        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "studio.youtube.com"):
+            if parts == ["watch"]:
+                video_id = parse_qs(parsed.query).get("v", [""])[0]
+            elif len(parts) == 2 and parts[0] in ("live", "embed"):
+                video_id = parts[1]
+            elif host == "studio.youtube.com" and len(parts) == 3 and parts[0] == "video" and parts[2] in ("livestreaming", "edit"):
+                video_id = parts[1]
+            else:
+                video_id = ""
+        else:
+            video_id = ""
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            return video_id
+    except (ValueError, TypeError):
+        pass
+    raise HTTPException(400, "Paste a YouTube watch or live-event link, not a channel or RTMP address.")
+
+def connected_channel_id(user_id):
+    with db() as con:
+        row = con.execute("SELECT channel_id FROM youtube_tokens WHERE user_id=?", (user_id,)).fetchone()
+    if not row or not row["channel_id"]:
+        raise HTTPException(400, "Connect your YouTube channel first.")
+    return row["channel_id"]
+
+def pick_youtube_broadcast(yt, user_id, video_id):
+    items = yt.liveBroadcasts().list(part="id,snippet,status,contentDetails", id=video_id).execute().get("items", [])
+    channel_id = connected_channel_id(user_id)
+    event = next((x for x in items if x.get("id") == video_id and x.get("snippet", {}).get("channelId") == channel_id), None)
+    if not event:
+        raise HTTPException(404, "This live event was not found on your connected YouTube channel.")
+    if event.get("status", {}).get("lifeCycleStatus") not in ("created", "ready"):
+        raise HTTPException(409, "Choose an upcoming broadcast that has not started. Active and completed streams are not changed.")
+    return event
+
+def broadcast_summary(event):
+    return {"id": event["id"], "title": event.get("snippet", {}).get("title", "YouTube Live"),
+            "privacy": event.get("status", {}).get("privacyStatus", "unlisted"),
+            "scheduledStartTime": event.get("snippet", {}).get("scheduledStartTime"),
+            "autoStart": bool(event.get("contentDetails", {}).get("enableAutoStart")),
+            "watchUrl": "https://www.youtube.com/watch?v=" + event["id"]}
+
+@app.get("/api/youtube/live/pick")
+def lookup_youtube_live(request: Request, link: str):
+    user = require_user(request)
+    video_id = parse_youtube_broadcast_id(link)
+    try:
+        yt = build("youtube", "v3", credentials=youtube_credentials(user["id"]), cache_discovery=False)
+        return broadcast_summary(pick_youtube_broadcast(yt, user["id"], video_id))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(502, "Could not look up the broadcast. Reconnect your YouTube channel and try again.")
+
+@app.get("/api/youtube/live/upcoming")
+def list_pickable_youtube_live(request: Request):
+    user = require_user(request)
+    try:
+        yt = build("youtube", "v3", credentials=youtube_credentials(user["id"]), cache_discovery=False)
+        channel_id = connected_channel_id(user["id"])
+        events = yt.liveBroadcasts().list(part="id,snippet,status,contentDetails", broadcastStatus="upcoming", broadcastType="all", maxResults=50).execute().get("items", [])
+        return [broadcast_summary(x) for x in events if x.get("snippet", {}).get("channelId") == channel_id and x.get("status", {}).get("lifeCycleStatus") in ("created", "ready")]
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(502, "Could not load upcoming broadcasts. Check your YouTube connection.")
+
+def prepare_existing_youtube_stream(yt, user_id, video_id):
+    event = pick_youtube_broadcast(yt, user_id, video_id)
+    if (user_id, video_id) in ACTIVE_ENCODERS:
+        raise HTTPException(409, "This broadcast already has a LiveConnect encoder.")
+    stream_id = event.get("contentDetails", {}).get("boundStreamId")
+    if stream_id:
+        streams = yt.liveStreams().list(part="id,snippet,cdn,status", id=stream_id).execute().get("items", [])
+        stream = next((x for x in streams if x.get("id") == stream_id and x.get("snippet", {}).get("channelId") == event["snippet"]["channelId"]), None)
+        if not stream or stream.get("status", {}).get("streamStatus") not in ("ready", "inactive"):
+            raise HTTPException(409, "The bound stream is unavailable or already receiving video. Stop the other encoder first.")
+        if stream.get("cdn", {}).get("ingestionType") != "rtmp":
+            raise HTTPException(409, "Choose an RTMP broadcast compatible with LiveConnect.")
+    else:
+        stream = yt.liveStreams().insert(part="snippet,cdn,contentDetails,status", body={
+            "snippet":{"title":event.get("snippet", {}).get("title", "LiveConnect")[:75]+" - LiveConnect ingest"},
+            "cdn":{"ingestionType":"rtmp","resolution":"variable","frameRate":"variable"},
+            "contentDetails":{"isReusable":False}}).execute()
+        try:
+            yt.liveBroadcasts().bind(part="id,contentDetails", id=video_id, streamId=stream["id"]).execute()
+        except Exception:
+            try: yt.liveStreams().delete(id=stream["id"]).execute()
+            except Exception: pass
+            raise
+    ingest = stream.get("cdn", {}).get("ingestionInfo", {})
+    address, key = ingest.get("ingestionAddress"), ingest.get("streamName")
+    if not address or not key:
+        raise HTTPException(502, "YouTube did not provide RTMP ingest details.")
+    PENDING_LIVE_TARGETS[(user_id, video_id)] = {"rtmp":address.rstrip("/")+"/"+key, "created":time.time()}
+    return {"ok":True, "broadcastId":video_id, "streamId":stream["id"], "watchUrl":"https://www.youtube.com/watch?v="+video_id,
+            "websocketPath":"/ws/youtube-stream/"+video_id, "autoStart":bool(event.get("contentDetails", {}).get("enableAutoStart")), "existing":True}
+
 @app.post("/api/youtube/live/start")
 async def start_browser_youtube_live(request: Request):
     user = require_paid_user(request)
@@ -575,11 +686,14 @@ async def start_browser_youtube_live(request: Request):
     title = str(body.get("title", "LiveConnect Browser Stream")).strip()[:100]
     privacy = body.get("privacyStatus", "unlisted")
     description = str(body.get("description", "Live stream created with LiveConnect")).strip()[:5000]
-    if not title or privacy not in ("public", "unlisted", "private"):
+    requested_link = str(body.get("broadcastLink") or "").strip()
+    if not requested_link and (not title or privacy not in ("public", "unlisted", "private")):
         raise HTTPException(400, "Enter a title and valid privacy status.")
     try:
         creds = youtube_credentials(user["id"])
         yt = build("youtube", "v3", credentials=creds, cache_discovery=False)
+        if requested_link:
+            return prepare_existing_youtube_stream(yt, user["id"], parse_youtube_broadcast_id(requested_link))
         scheduled = datetime.now(timezone.utc) + timedelta(minutes=5)
         broadcast = yt.liveBroadcasts().insert(part="snippet,status,contentDetails", body={
             "snippet": {"title": title, "description": description,
